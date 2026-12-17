@@ -22,15 +22,22 @@
   font: 500 11px/1 system-ui, -apple-system, sans-serif; padding: 5px 8px; border-radius: 5px; }
 .asrp-sort button[aria-pressed="true"] { background: rgb(54,54,56); color: rgb(245,245,247); }
 
-.asrp-meta { display: block; margin-top: 3px; font: 400 11.5px/1.25 system-ui, -apple-system, sans-serif;
-  color: rgba(245,245,247,.45); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.asrp-meta b { font-weight: 500; color: rgba(245,245,247,.75); }
-.item.current .asrp-meta, .item.current .asrp-meta b { color: rgba(255,255,255,.85); }
-.asrp-fresh { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: #30d158; margin-right: 5px; vertical-align: 1px; }
-.asrp-hidden { display: none !important; }
+/* Per-row line, drawn from data attributes (no extra nodes inside the portal's rows). */
+.item .item-padded-content[data-asrp-meta]::after {
+  content: attr(data-asrp-meta); display: block; margin-top: 3px;
+  font: 400 11.5px/1.25 system-ui, -apple-system, sans-serif; color: rgba(245,245,247,.5);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.item .item-padded-content[data-asrp-fresh]::after {
+  padding-left: 11px; color: rgba(245,245,247,.75);
+  background: radial-gradient(circle at 3px 50%, #30d158 3px, transparent 3.5px) no-repeat;
+}
+.item.current .item-padded-content[data-asrp-meta]::after { color: rgba(255,255,255,.85); }
+.item[data-asrp-hidden] { display: none !important; }
 
 /* Detail page: status history */
-.asrp-history { align-self: stretch; margin: 22px 0 0 0; padding: 14px 16px; border-radius: 14px; background: rgb(29,29,30); }
+.asrp-history { box-sizing: border-box; margin: 4px 40px 20px; padding: 14px 16px; border-radius: 14px; background: rgb(29,29,30); }
+.asrp-history.asrp-floating { position: absolute; max-width: none; margin: 0; }
 .asrp-history h3 { margin: 0 0 10px; font: 600 13px/1.2 system-ui, -apple-system, sans-serif; color: rgb(245,245,247); letter-spacing: -0.01em; }
 .asrp-history ol { list-style: none; margin: 0; padding: 0; position: relative; }
 .asrp-history li { position: relative; padding: 0 0 9px 20px; font: 400 12.5px/1.35 system-ui, -apple-system, sans-serif; color: rgb(245,245,247); }

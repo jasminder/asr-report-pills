@@ -127,20 +127,22 @@
       bar.querySelectorAll('.asrp-sort button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.s === prefs.sort)));
       bar.querySelector('.asrp-checked').textContent = db.__lastChecked ? 'Checked ' + fmtShort(db.__lastChecked) : '';
 
-      // per-row meta + filter
+      // per-row meta + filter. No nodes are added inside the portal's rows (its renderer owns them):
+      // the line is drawn by CSS ::after from data attributes, and filtering is a data attribute too.
       for (const r of rows) {
         const rec = db[r.id] || {};
         const last = (rec.transitions || []).slice(-1)[0];
-        let meta = r.btn.querySelector('.asrp-meta');
-        if (!meta) { meta = document.createElement('span'); meta.className = 'asrp-meta'; r.btn.querySelector('.item-padded-content').appendChild(meta); }
-        const fresh = last && (Date.now() - new Date(last.at)) < 86400000;
+        const pad = r.btn.querySelector('.item-padded-content');
+        const fresh = !!last && (Date.now() - new Date(last.at)) < 86400000;
         const dupKind = r.status === 'Duplicate' ? (/internal/i.test(r.note) ? ' · internal' : /another researcher/i.test(r.note) ? ' · other researcher' : '') : '';
         const text = last
-          ? `${fresh ? '<span class="asrp-fresh"></span>' : ''}<b>${esc(last.from)} → ${esc(last.to)}</b> · ${ago(last.at)}${dupKind}`
+          ? `${last.from} → ${last.to} · ${ago(last.at)}${dupKind}`
           : `Tracking since ${new Date(rec.firstSeen || Date.now()).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}${dupKind}`;
-        if (meta.innerHTML !== text) meta.innerHTML = text;
-        meta.title = (rec.transitions || []).map(t => `${fmt(t.at)}  ${t.from} → ${t.to}`).join('\n') || 'No change recorded yet';
-        r.btn.classList.toggle('asrp-hidden', prefs.filter !== 'All' && r.status !== prefs.filter);
+        const setAttr = (el, k, v) => { if (!el) return; if (v === null) { if (el.hasAttribute(k)) el.removeAttribute(k); } else if (el.getAttribute(k) !== v) el.setAttribute(k, v); };
+        setAttr(pad, 'data-asrp-meta', text);
+        setAttr(pad, 'data-asrp-fresh', fresh ? '1' : null);
+        setAttr(pad, 'title', (rec.transitions || []).map(t => `${fmt(t.at)}  ${t.from} → ${t.to}`).join('\n') || 'No change recorded yet');
+        setAttr(r.btn, 'data-asrp-hidden', prefs.filter !== 'All' && r.status !== prefs.filter ? '1' : null);
       }
 
       // sort with CSS order only (never move the portal's own nodes; DOM order = portal order)
@@ -162,15 +164,44 @@
   // ---------- detail view ----------
   function renderHistory() {
     const m = location.pathname.match(/\/reports\/(OE\d+)/);
-    // The portal positions its timeline absolutely, so the card lives INSIDE the timeline column
-    // (as its last item) and moves with it instead of overlapping it.
-    const timeline = document.querySelector('.item-container .item-timeline');
-    if (!m || !timeline) return;
+    // Two portal layouts: (a) no comments: the timeline is absolutely positioned and centred;
+    // (b) with comments: an .entries-container thread in normal flow. The card is always OUR node,
+    // a direct child of .item-container (never inside the portal's own timeline or thread).
+    const container = document.querySelector('.item-container');
+    if (!m || !container) return;
     const rec = db[m[1]];
     let card = document.querySelector('.asrp-history');
     if (!rec) { if (card) card.remove(); return; }
     if (!card) { card = document.createElement('section'); card.className = 'asrp-history'; }
-    if (card.parentElement !== timeline || timeline.lastElementChild !== card) timeline.appendChild(card);
+    const tlBox = container.querySelector('.item-timeline-center-container');
+    const timeline = tlBox && tlBox.querySelector('.item-timeline');
+    const callout = container.querySelector('.item-details-callout');
+    // Side margin = where the report title starts inside the pane (so the card spans the same width).
+    const sideMargin = () => {
+      const title = callout && (callout.querySelector('.item-title-container') || callout.firstElementChild);
+      if (!title) return 40;
+      return Math.max(16, Math.round(title.getBoundingClientRect().left - container.getBoundingClientRect().left));
+    };
+    if (tlBox && timeline) {
+      if (card.parentElement !== container || container.lastElementChild !== card) container.appendChild(card);
+      card.classList.add('asrp-floating');
+      const place = () => {
+        const c = container.getBoundingClientRect(), b = tlBox.getBoundingClientRect();
+        const top = Math.round(b.bottom - c.top + container.scrollTop + 16);
+        const side = sideMargin();                         // full width, aligned with the report title
+        const left = side, width = Math.round(container.clientWidth - 2 * side);
+        if (card.style.top !== top + 'px') card.style.top = top + 'px';
+        if (card.style.left !== left + 'px') card.style.left = left + 'px';
+        if (card.style.width !== width + 'px') card.style.width = width + 'px';
+      };
+      requestAnimationFrame(place);
+    } else if (callout) {
+      card.classList.remove('asrp-floating');
+      ['top', 'left', 'width'].forEach(k => { if (card.style[k]) card.style[k] = ''; });
+      if (callout.nextElementSibling !== card) callout.after(card);
+      const side = sideMargin() + 'px';
+      if (card.style.marginLeft !== side) { card.style.marginLeft = side; card.style.marginRight = side; }
+    }
     const items = (rec.transitions || []).map(t =>
       `<li class="${SC(t.to)}">${esc(t.from)} → <b>${esc(t.to)}</b> <span class="asrp-when">· ${fmt(t.at)}${t.source === 'log' ? ' · imported' : ''}</span></li>`).reverse();
     items.push(`<li class="asrp-s-first"><span class="asrp-when">Tracking since ${fmt(rec.firstSeen)}</span></li>`);
@@ -203,9 +234,10 @@
     tick();
     new MutationObserver(muts => {
       if (rendering) return;
-      if (muts.every(m => [...m.addedNodes, ...m.removedNodes].every(n => n.nodeType === 1 && (n.classList?.contains('asrp-meta') || n.classList?.contains('asrp-bar') || n.classList?.contains('asrp-history'))) && m.type === 'childList')) return;
+      if (muts.every(m => [...m.addedNodes, ...m.removedNodes].every(n => n.nodeType === 1 && (n.classList?.contains('asrp-bar') || n.classList?.contains('asrp-history'))) && m.type === 'childList')) return;
       schedule();
-    }).observe(document.body, { childList: true, subtree: true });
+    }).observe(document.body, { childList: true, subtree: true, characterData: true });
     setInterval(tick, 60000); // refresh "x ago" labels
+    window.addEventListener('resize', () => schedule());
   })();
 })();
