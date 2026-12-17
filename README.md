@@ -52,6 +52,11 @@ report is always there.
 3. Click **Load unpacked** and choose the repository folder.
 4. Open (or reload) https://security.apple.com/reports.
 
+## Build it yourself
+
+Don't want to install someone else's extension? [PROMPT.md](PROMPT.md) has a ready-made prompt you can give
+your own AI coding assistant (for example Claude) to build an equivalent extension from scratch.
+
 ## Disclaimer
 
 Not affiliated with or endorsed by Apple. It only reorganises information already shown to you on your own
