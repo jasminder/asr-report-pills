@@ -185,6 +185,8 @@
     if (tlBox && timeline) {
       if (card.parentElement !== container || container.lastElementChild !== card) container.appendChild(card);
       card.classList.add('asrp-floating');
+      // clear inline margins left over from the comments layout (SPA navigation reuses the card)
+      if (card.style.marginLeft || card.style.marginRight) { card.style.marginLeft = ''; card.style.marginRight = ''; }
       const place = () => {
         const c = container.getBoundingClientRect(), b = tlBox.getBoundingClientRect();
         const top = Math.round(b.bottom - c.top + container.scrollTop + 16);
