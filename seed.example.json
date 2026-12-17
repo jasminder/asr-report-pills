@@ -1,0 +1,6 @@
+{
+  "note": "Optional. Copy to seed.json to import status changes you already knew before installing. Times are ISO 8601. seed.json is git-ignored.",
+  "transitions": [
+    {"id": "OE0000000000000", "from": "Received", "to": "Reviewing", "at": "2026-01-01T10:00:00+05:30"}
+  ]
+}

@@ -1,0 +1,211 @@
+// ASR Report Pills — content script for security.apple.com/reports.
+// Reads only what the portal already shows in the sidebar; stores history in chrome.storage.local (this browser only).
+(() => {
+  const KEY = 'asrp.reports.v1';
+  const PREF = 'asrp.prefs.v1';
+  const ORDER = ['Received', 'Reviewing', 'Need more info', 'Reproduced', 'Resolved', 'Duplicate', 'Closed'];
+  const RANK = s => { const i = ORDER.indexOf(s); return i < 0 ? 99 : i; };
+  // Page CSP blocks inline style attributes, so colours come from classes in content.css.
+  const SC = s => 'asrp-s-' + String(s || '').toLowerCase().replace(/[^a-z]+/g, '-');
+  const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+  let db = {};                       // id -> {title, status, tab, firstSeen, lastChecked, lastChange, transitions[]}
+  let prefs = { filter: 'All', sort: 'portal' };
+  let rendering = false;
+
+  const now = () => new Date().toISOString();
+  const store = { get: k => new Promise(r => chrome.storage.local.get(k, v => r(v[k]))),
+                  set: (k, v) => new Promise(r => chrome.storage.local.set({ [k]: v }, r)) };
+
+  function ago(iso) {
+    if (!iso) return '';
+    const s = (Date.now() - new Date(iso)) / 1000;
+    if (s < 60) return 'just now';
+    if (s < 3600) return Math.floor(s / 60) + 'm ago';
+    if (s < 86400) return Math.floor(s / 3600) + 'h ago';
+    const d = Math.floor(s / 86400);
+    return d < 30 ? d + 'd ago' : new Date(iso).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+  }
+  const fmt = iso => new Date(iso).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+  const fmtShort = iso => { const d = new Date(iso); return d.toDateString() === new Date().toDateString()
+    ? d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' }) : fmt(iso); };
+
+  function currentTab() {
+    const a = document.querySelector('.tabnav-link.current');
+    return a ? a.textContent.trim() : 'Open';
+  }
+
+  function readRows() {
+    return [...document.querySelectorAll('.items-container > button.item')].map(btn => {
+      const idBox = btn.querySelector('.item-id');
+      const kids = idBox ? [...idBox.children] : [];
+      const parts = kids.map(d => d.textContent.trim());
+      const title = (btn.querySelector('.item-title') || {}).textContent || '';
+      const note = (kids[1] && kids[1].getAttribute('title')) || '';   // e.g. "may duplicate another researcher's report"
+      return { btn, id: parts[0], status: parts[1] || '', title: title.trim(), note };
+    }).filter(r => /^OE\d+/.test(r.id || ''));
+  }
+
+  async function seedOnce() {
+    if (db.__seeded) return;
+    try {
+      const seed = await fetch(chrome.runtime.getURL('seed.json')).then(r => r.json());
+      for (const t of seed.transitions) {
+        const r = db[t.id] || (db[t.id] = { transitions: [], firstSeen: t.at });
+        const at = new Date(t.at).toISOString();   // normalise to UTC ISO so times compare correctly
+        if (!r.transitions.some(x => x.at === at && x.to === t.to)) r.transitions.push({ from: t.from, to: t.to, at, source: 'log' });
+        r.transitions.sort((a, b) => new Date(a.at) - new Date(b.at));
+        r.lastChange = r.transitions[r.transitions.length - 1].at;
+      }
+    } catch (e) { /* no seed */ }
+    db.__seeded = true;
+  }
+
+  async function record(rows) {
+    const t = now(), tab = currentTab();
+    let changed = false;
+    for (const { id, status, title, note } of rows) {
+      if (!status) continue;
+      const r = db[id] || (db[id] = { firstSeen: t, transitions: [] });
+      if (r.status && r.status !== status) {
+        r.transitions.push({ from: r.status, to: status, at: t, source: 'seen' });
+        r.lastChange = t; changed = true;
+      } else if (!r.status && !r.lastChange) {
+        r.lastChange = null;
+      }
+      r.status = status; r.title = title; r.tab = tab; r.lastChecked = t; r.note = note;
+    }
+    db.__lastChecked = t;
+    await store.set(KEY, db);
+    return changed;
+  }
+
+  // ---------- list view ----------
+  function ensureBar() {
+    let bar = document.querySelector('.asrp-bar');
+    const controls = document.querySelector('.items-controls');
+    if (!controls) return null;
+    if (!bar) {
+      bar = document.createElement('div');
+      bar.className = 'asrp-bar';
+      bar.innerHTML = '<div class="asrp-pills" role="toolbar" aria-label="Filter by status"></div>' +
+        '<div class="asrp-sub"><span class="asrp-checked"></span>' +
+        '<span class="asrp-sort" role="group" aria-label="Sort">' +
+        '<button data-s="portal">Actual</button><button data-s="changed">Changed</button><button data-s="status">Status</button>' +
+        '</span></div>';
+      controls.after(bar);
+      bar.querySelector('.asrp-sort').addEventListener('click', e => {
+        const s = e.target.dataset.s; if (!s) return;
+        prefs.sort = s; store.set(PREF, prefs); render();
+      });
+      bar.querySelector('.asrp-pills').addEventListener('click', e => {
+        const p = e.target.closest('.asrp-pill'); if (!p) return;
+        prefs.filter = p.dataset.f; store.set(PREF, prefs); render();
+      });
+    }
+    return bar;
+  }
+
+  function render() {
+    if (rendering) return;
+    rendering = true;
+    try {
+      const rows = readRows();
+      const bar = ensureBar();
+      if (!bar || !rows.length) return;
+
+      // pills
+      const counts = {};
+      rows.forEach(r => counts[r.status] = (counts[r.status] || 0) + 1);
+      const statuses = Object.keys(counts).sort((a, b) => RANK(a) - RANK(b));
+      if (prefs.filter !== 'All' && !counts[prefs.filter]) prefs.filter = 'All';
+      const pill = (f, n, c) => `<button class="asrp-pill" data-f="${esc(f)}" aria-pressed="${prefs.filter === f}">` +
+        (c ? `<span class="asrp-dot ${SC(f)}"></span>` : '') + `${esc(f)} <span class="asrp-count">${n}</span></button>`;
+      const html = pill('All', rows.length) + statuses.map(s => pill(s, counts[s], true)).join('');
+      const pillsEl = bar.querySelector('.asrp-pills');
+      if (pillsEl.innerHTML !== html) pillsEl.innerHTML = html;
+      bar.querySelectorAll('.asrp-sort button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.s === prefs.sort)));
+      bar.querySelector('.asrp-checked').textContent = db.__lastChecked ? 'Checked ' + fmtShort(db.__lastChecked) : '';
+
+      // per-row meta + filter
+      for (const r of rows) {
+        const rec = db[r.id] || {};
+        const last = (rec.transitions || []).slice(-1)[0];
+        let meta = r.btn.querySelector('.asrp-meta');
+        if (!meta) { meta = document.createElement('span'); meta.className = 'asrp-meta'; r.btn.querySelector('.item-padded-content').appendChild(meta); }
+        const fresh = last && (Date.now() - new Date(last.at)) < 86400000;
+        const dupKind = r.status === 'Duplicate' ? (/internal/i.test(r.note) ? ' · internal' : /another researcher/i.test(r.note) ? ' · other researcher' : '') : '';
+        const text = last
+          ? `${fresh ? '<span class="asrp-fresh"></span>' : ''}<b>${esc(last.from)} → ${esc(last.to)}</b> · ${ago(last.at)}${dupKind}`
+          : `Tracking since ${new Date(rec.firstSeen || Date.now()).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}${dupKind}`;
+        if (meta.innerHTML !== text) meta.innerHTML = text;
+        meta.title = (rec.transitions || []).map(t => `${fmt(t.at)}  ${t.from} → ${t.to}`).join('\n') || 'No change recorded yet';
+        r.btn.classList.toggle('asrp-hidden', prefs.filter !== 'All' && r.status !== prefs.filter);
+      }
+
+      // sort with CSS order only (never move the portal's own nodes; DOM order = portal order)
+      const idx = new Map(rows.map((r, i) => [r, i]));
+      const sorted = [...rows].sort((a, b) => {
+        if (prefs.sort === 'changed') {
+          const ts = id => { const v = (db[id] || {}).lastChange; return v ? new Date(v).getTime() : 0; };
+          return ts(b.id) - ts(a.id) || idx.get(a) - idx.get(b);
+        }
+        if (prefs.sort === 'status') return RANK(a.status) - RANK(b.status) || idx.get(a) - idx.get(b);
+        return idx.get(a) - idx.get(b);
+      });
+      sorted.forEach((r, i) => { if (r.btn.style.order !== String(i)) r.btn.style.order = String(i); });
+    } finally {
+      rendering = false;
+    }
+  }
+
+  // ---------- detail view ----------
+  function renderHistory() {
+    const m = location.pathname.match(/\/reports\/(OE\d+)/);
+    const container = document.querySelector('.item-container');
+    const anchor = document.querySelector('.item-timeline-center-container');
+    if (!m || !container || !anchor) return;
+    const rec = db[m[1]];
+    let card = container.querySelector('.asrp-history');
+    if (!rec) { if (card) card.remove(); return; }
+    if (!card) { card = document.createElement('section'); card.className = 'asrp-history'; }
+    const comment = container.querySelector('.item-comment-new');
+    if (card.parentElement !== container) (comment ? container.insertBefore(card, comment) : anchor.after(card));
+    const items = (rec.transitions || []).map(t =>
+      `<li class="${SC(t.to)}">${esc(t.from)} → <b>${esc(t.to)}</b> <span class="asrp-when">· ${fmt(t.at)}${t.source === 'log' ? ' · imported' : ''}</span></li>`).reverse();
+    items.push(`<li class="asrp-s-first"><span class="asrp-when">Tracking since ${fmt(rec.firstSeen)}</span></li>`);
+    const html = `<h3>Status history</h3><ol>${items.join('')}</ol>` +
+      `<div class="asrp-foot">Now ${esc(rec.status) || '—'} · last checked ${rec.lastChecked ? fmt(rec.lastChecked) : '—'}</div>`;
+    if (card.dataset.id !== m[1] || card.innerHTML !== html) { card.innerHTML = html; card.dataset.id = m[1]; }
+  }
+
+  // ---------- wiring ----------
+  let timer = null;
+  async function tick() {
+    const rows = readRows();
+    if (rows.length) await record(rows);
+    render();
+    renderHistory();
+  }
+  const schedule = () => { clearTimeout(timer); timer = setTimeout(tick, 250); };
+
+  (async () => {
+    db = (await store.get(KEY)) || {};
+    prefs = Object.assign(prefs, (await store.get(PREF)) || {});
+    await seedOnce();
+    for (const [k, r] of Object.entries(db)) {          // migrate: older seed times were stored with +05:30
+      if (!k.startsWith('OE') || !r.transitions) continue;
+      r.transitions.forEach(t => { t.at = new Date(t.at).toISOString(); });
+      r.transitions.sort((a, b) => new Date(a.at) - new Date(b.at));
+      if (r.transitions.length) r.lastChange = r.transitions[r.transitions.length - 1].at;
+    }
+    await store.set(KEY, db);
+    tick();
+    new MutationObserver(muts => {
+      if (rendering) return;
+      if (muts.every(m => [...m.addedNodes, ...m.removedNodes].every(n => n.nodeType === 1 && (n.classList?.contains('asrp-meta') || n.classList?.contains('asrp-bar') || n.classList?.contains('asrp-history'))) && m.type === 'childList')) return;
+      schedule();
+    }).observe(document.body, { childList: true, subtree: true });
+    setInterval(tick, 60000); // refresh "x ago" labels
+  })();
+})();
