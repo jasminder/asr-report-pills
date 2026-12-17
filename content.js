@@ -14,8 +14,22 @@
   let rendering = false;
 
   const now = () => new Date().toISOString();
-  const store = { get: k => new Promise(r => chrome.storage.local.get(k, v => r(v[k]))),
-                  set: (k, v) => new Promise(r => chrome.storage.local.set({ [k]: v }, r)) };
+  // When the extension is reloaded or updated, this old copy keeps running in open tabs but can no
+  // longer reach chrome.* ("Extension context invalidated"). Detect that and shut this copy down quietly.
+  let observer = null, interval = null, dead = false;
+  const alive = () => { try { return !dead && !!(chrome.runtime && chrome.runtime.id); } catch (e) { return false; } };
+  function shutdown() {
+    if (dead) return; dead = true;
+    if (observer) observer.disconnect();
+    if (interval) clearInterval(interval);
+    window.removeEventListener('resize', schedule);
+  }
+  const store = {
+    get: k => new Promise(r => { if (!alive()) { shutdown(); return r(undefined); }
+      try { chrome.storage.local.get(k, v => r(chrome.runtime.lastError ? undefined : v[k])); } catch (e) { shutdown(); r(undefined); } }),
+    set: (k, v) => new Promise(r => { if (!alive()) { shutdown(); return r(); }
+      try { chrome.storage.local.set({ [k]: v }, () => r()); } catch (e) { shutdown(); r(); } })
+  };
 
   function ago(iso) {
     if (!iso) return '';
@@ -215,6 +229,7 @@
   // ---------- wiring ----------
   let timer = null;
   async function tick() {
+    if (!alive()) return shutdown();
     const rows = readRows();
     if (rows.length) await record(rows);
     render();
@@ -234,12 +249,13 @@
     }
     await store.set(KEY, db);
     tick();
-    new MutationObserver(muts => {
+    observer = new MutationObserver(muts => {
+      if (!alive()) return shutdown();
       if (rendering) return;
       if (muts.every(m => [...m.addedNodes, ...m.removedNodes].every(n => n.nodeType === 1 && (n.classList?.contains('asrp-bar') || n.classList?.contains('asrp-history'))) && m.type === 'childList')) return;
       schedule();
     }).observe(document.body, { childList: true, subtree: true, characterData: true });
-    setInterval(tick, 60000); // refresh "x ago" labels
-    window.addEventListener('resize', () => schedule());
+    interval = setInterval(() => alive() ? tick() : shutdown(), 60000); // refresh "x ago" labels
+    window.addEventListener('resize', schedule);
   })();
 })();
