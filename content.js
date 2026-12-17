@@ -162,15 +162,15 @@
   // ---------- detail view ----------
   function renderHistory() {
     const m = location.pathname.match(/\/reports\/(OE\d+)/);
-    const container = document.querySelector('.item-container');
-    const anchor = document.querySelector('.item-timeline-center-container');
-    if (!m || !container || !anchor) return;
+    // The portal positions its timeline absolutely, so the card lives INSIDE the timeline column
+    // (as its last item) and moves with it instead of overlapping it.
+    const timeline = document.querySelector('.item-container .item-timeline');
+    if (!m || !timeline) return;
     const rec = db[m[1]];
-    let card = container.querySelector('.asrp-history');
+    let card = document.querySelector('.asrp-history');
     if (!rec) { if (card) card.remove(); return; }
     if (!card) { card = document.createElement('section'); card.className = 'asrp-history'; }
-    const comment = container.querySelector('.item-comment-new');
-    if (card.parentElement !== container) (comment ? container.insertBefore(card, comment) : anchor.after(card));
+    if (card.parentElement !== timeline || timeline.lastElementChild !== card) timeline.appendChild(card);
     const items = (rec.transitions || []).map(t =>
       `<li class="${SC(t.to)}">${esc(t.from)} → <b>${esc(t.to)}</b> <span class="asrp-when">· ${fmt(t.at)}${t.source === 'log' ? ' · imported' : ''}</span></li>`).reverse();
     items.push(`<li class="asrp-s-first"><span class="asrp-when">Tracking since ${fmt(rec.firstSeen)}</span></li>`);
