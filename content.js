@@ -3,7 +3,7 @@
 (() => {
   const KEY = 'asrp.reports.v1';
   const PREF = 'asrp.prefs.v1';
-  const ORDER = ['Received', 'Reviewing', 'Need more info', 'Reproduced', 'Resolved', 'Duplicate', 'Closed'];
+  const ORDER = ['Received', 'Reviewing', 'Need more info', 'Reproduced', 'In progress', 'Resolved', 'Duplicate', 'Closed'];
   const RANK = s => { const i = ORDER.indexOf(s); return i < 0 ? 99 : i; };
   // Page CSP blocks inline style attributes, so colours come from classes in content.css.
   const SC = s => 'asrp-s-' + String(s || '').toLowerCase().replace(/[^a-z]+/g, '-');

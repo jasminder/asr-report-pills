@@ -50,9 +50,41 @@
 /* Status colours (system palette) */
 .asrp-s-received { --c: #8e8e93; } .asrp-s-reviewing { --c: #ffd60a; } .asrp-s-reproduced { --c: #30d158; }
 .asrp-s-need-more-info { --c: #ff9f0a; } .asrp-s-duplicate { --c: #bf5af2; } .asrp-s-resolved { --c: #64d2ff; }
-.asrp-s-closed { --c: #636366; } .asrp-s-first { --c: #48484a; }
+.asrp-s-closed { --c: #636366; } .asrp-s-first { --c: #48484a; } .asrp-s-in-progress { --c: #5e5ce6; }
 
 /* Sorting uses CSS order on the portal's list (its nodes are never moved). */
 .items-container { display: flex; flex-direction: column; }
 .asrp-pill:focus:not(:focus-visible), .asrp-sort button:focus:not(:focus-visible) { outline: none; }
 .asrp-pill:focus-visible, .asrp-sort button:focus-visible { outline: 2px solid rgb(22,98,225); outline-offset: 2px; }
+
+/* Light appearance: the portal follows the system setting, so match its light sidebar
+   (controls rgb(242,242,247) like the search field / segmented control, text near-black). */
+@media (prefers-color-scheme: light) {
+  .asrp-pill { background: rgb(242,242,247); color: rgb(29,29,31); }
+  .asrp-pill:hover { background: rgb(229,229,234); }
+  .asrp-pill[aria-pressed="true"] { background: rgb(29,29,31); color: #fff; }
+  .asrp-pill .asrp-count { color: rgba(0,0,0,.45); }
+  .asrp-pill[aria-pressed="true"] .asrp-count { color: rgba(255,255,255,.6); }
+
+  .asrp-sub { color: rgba(0,0,0,.5); }
+  .asrp-sort { background: rgb(242,242,247); }
+  .asrp-sort button { color: rgba(0,0,0,.6); }
+  .asrp-sort button[aria-pressed="true"] { background: #fff; color: rgb(29,29,31); box-shadow: 0 1px 2px rgba(0,0,0,.12); }
+
+  .item .item-padded-content[data-asrp-meta]::after { color: rgba(0,0,0,.5); }
+  .item .item-padded-content[data-asrp-fresh]::after { color: rgba(0,0,0,.72);
+    background: radial-gradient(circle at 3px 50%, #34c759 3px, transparent 3.5px) no-repeat; }
+  /* Selected row is blue in both appearances: keep the line white there. */
+  .item.current .item-padded-content[data-asrp-meta]::after,
+  .item.current .item-padded-content[data-asrp-fresh]::after { color: rgba(255,255,255,.85); }
+
+  .asrp-history { background: rgb(242,242,247); }
+  .asrp-history h3, .asrp-history li { color: rgb(29,29,31); }
+  .asrp-history li:not(:last-child)::after { background: rgba(0,0,0,.12); }
+  .asrp-history .asrp-when { color: rgba(0,0,0,.5); }
+  .asrp-history .asrp-foot { color: rgba(0,0,0,.45); }
+
+  /* Light-mode system colours (better contrast on white). */
+  .asrp-s-reviewing { --c: #ffcc00; } .asrp-s-reproduced { --c: #34c759; } .asrp-s-need-more-info { --c: #ff9500; }
+  .asrp-s-duplicate { --c: #af52de; } .asrp-s-resolved { --c: #32ade6; } .asrp-s-closed { --c: #aeaeb2; } .asrp-s-first { --c: #c7c7cc; } .asrp-s-in-progress { --c: #5856d6; }
+}
