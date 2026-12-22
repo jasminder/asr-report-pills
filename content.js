@@ -11,7 +11,8 @@
 
   let db = {};                       // id -> {title, status, tab, firstSeen, lastChecked, lastChange, transitions[]}
   let prefs = { filter: 'All', sort: 'portal' };
-  let rendering = false;
+  let rendering = false, activeTab = null;
+  let timer = null, busy = false, pending = false;
 
   const now = () => new Date().toISOString();
   // When the extension is reloaded or updated, this old copy keeps running in open tabs but can no
@@ -20,15 +21,22 @@
   const alive = () => { try { return !dead && !!(chrome.runtime && chrome.runtime.id); } catch (e) { return false; } };
   function shutdown() {
     if (dead) return; dead = true;
+    clearTimeout(timer);
+    clearTimeout(historyTimer);
+    window.removeEventListener('load', schedule);
+    window.navigation?.removeEventListener('currententrychange', routeChanged);
+    window.removeEventListener('popstate', routeChanged);
+    document.removeEventListener('visibilitychange', schedule);
+
     if (observer) observer.disconnect();
     if (interval) clearInterval(interval);
     window.removeEventListener('resize', schedule);
   }
   const store = {
     get: k => new Promise(r => { if (!alive()) { shutdown(); return r(undefined); }
-      try { chrome.storage.local.get(k, v => r(chrome.runtime.lastError ? undefined : v[k])); } catch (e) { shutdown(); r(undefined); } }),
+      try { chrome.storage.local.get(k, v => { if (chrome.runtime.lastError) shutdown(); r(v?.[k]); }); } catch (e) { shutdown(); r(undefined); } }),
     set: (k, v) => new Promise(r => { if (!alive()) { shutdown(); return r(); }
-      try { chrome.storage.local.set({ [k]: v }, () => r()); } catch (e) { shutdown(); r(); } })
+      try { chrome.storage.local.set({ [k]: v }, () => { if (chrome.runtime.lastError) shutdown(); r(); }); } catch (e) { shutdown(); r(); } })
   };
 
   function ago(iso) {
@@ -77,10 +85,11 @@
 
   async function record(rows) {
     const t = now(), tab = currentTab();
-    let changed = false;
+    let changed = !db.__lastChecked || Date.now() - Date.parse(db.__lastChecked) >= 60000;
     for (const { id, status, title, note } of rows) {
       if (!status) continue;
       const r = db[id] || (db[id] = { firstSeen: t, transitions: [] });
+      if (r.status !== status || r.title !== title || r.tab !== tab || r.note !== note) changed = true;
       if (r.status && r.status !== status) {
         r.transitions.push({ from: r.status, to: status, at: t, source: 'seen' });
         r.lastChange = t; changed = true;
@@ -89,12 +98,24 @@
       }
       r.status = status; r.title = title; r.tab = tab; r.lastChecked = t; r.note = note;
     }
+    if (!changed) return false;
     db.__lastChecked = t;
     await store.set(KEY, db);
     return changed;
   }
 
   // ---------- list view ----------
+  function updateSteps(pills) {
+    const strip = pills.parentElement;
+    const prev = strip.firstElementChild, next = strip.lastElementChild;
+    // Compare the full row with the space available without the arrows.
+    const width = pills.lastElementChild?.getBoundingClientRect().right -
+      pills.firstElementChild?.getBoundingClientRect().left;
+    strip.classList.toggle('asrp-overflow', width > strip.clientWidth + 1);
+    prev.disabled = pills.scrollLeft <= 1;
+    next.disabled = pills.scrollLeft + pills.clientWidth >= pills.scrollWidth - 1;
+  }
+
   function ensureBar() {
     let bar = document.querySelector('.asrp-bar');
     const controls = document.querySelector('.items-controls');
@@ -102,19 +123,38 @@
     if (!bar) {
       bar = document.createElement('div');
       bar.className = 'asrp-bar';
-      bar.innerHTML = '<div class="asrp-pills" role="toolbar" aria-label="Filter by status"></div>' +
+      bar.innerHTML = '<div class="asrp-strip">' +
+        '<button type="button" class="asrp-step" aria-label="Scroll statuses left"></button>' +
+        '<div class="asrp-pills" role="group" aria-label="Filter by status"></div>' +
+        '<button type="button" class="asrp-step" aria-label="Scroll statuses right"></button></div>' +
         '<div class="asrp-sub"><span class="asrp-checked"></span>' +
         '<span class="asrp-sort" role="group" aria-label="Sort">' +
-        '<button data-s="portal">Actual</button><button data-s="changed">Changed</button><button data-s="status">Status</button>' +
+        '<button type="button" data-s="portal">Actual</button><button type="button" data-s="changed">Changed</button><button type="button" data-s="status">Status</button>' +
         '</span></div>';
       controls.after(bar);
       bar.querySelector('.asrp-sort').addEventListener('click', e => {
         const s = e.target.dataset.s; if (!s) return;
-        prefs.sort = s; store.set(PREF, prefs); render();
+        prefs.sort = s; store.set(PREF, { sort: prefs.sort }); render();
       });
-      bar.querySelector('.asrp-pills').addEventListener('click', e => {
+      const pills = bar.querySelector('.asrp-pills');
+      pills.addEventListener('scroll', () => updateSteps(pills), { passive: true });
+      pills.addEventListener('wheel', e => {
+        if (e.ctrlKey || e.shiftKey || Math.abs(e.deltaX) >= Math.abs(e.deltaY)) return;
+        const max = pills.scrollWidth - pills.clientWidth;
+        if (max <= 0 || (e.deltaY < 0 ? pills.scrollLeft <= 0 : pills.scrollLeft >= max - 1)) return;
+        e.preventDefault();
+        pills.scrollLeft += e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? pills.clientWidth : 1);
+      }, { passive: false });
+      bar.querySelectorAll('.asrp-step').forEach((button, index) => {
+        button.addEventListener('click', () => pills.scrollBy({
+          left: (index ? 1 : -1) * Math.max(60, pills.clientWidth * .8),
+          behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth'
+        }));
+      });
+      pills.addEventListener('click', e => {
         const p = e.target.closest('.asrp-pill'); if (!p) return;
-        prefs.filter = p.dataset.f; store.set(PREF, prefs); render();
+        prefs.filter = p.dataset.f; render();
+        pills.querySelector('[aria-pressed="true"]')?.scrollIntoView?.({block:'nearest', inline:'nearest'});
       });
     }
     return bar;
@@ -125,21 +165,48 @@
     rendering = true;
     try {
       const rows = readRows();
+      const valid = new Set(rows.map(r => r.btn));
+      for (const pad of document.querySelectorAll('[data-asrp-meta]')) {
+        const btn = pad.closest('button.item');
+        if (valid.has(btn)) continue;
+        pad.removeAttribute('data-asrp-meta');
+        pad.removeAttribute('data-asrp-fresh');
+        pad.removeAttribute('title');
+        if (btn) { btn.removeAttribute('data-asrp-hidden'); btn.style.order = ''; }
+      }
+      const tab = currentTab();
+      const tabChanged = activeTab !== tab;
+      if (tabChanged) prefs.filter = 'All';
+      activeTab = tab;
+      if (!rows.length || !document.querySelector('.items-controls')) {
+        document.querySelector('.asrp-bar')?.remove();
+        return;
+      }
       const bar = ensureBar();
-      if (!bar || !rows.length) return;
 
       // pills
-      const counts = {};
+      const counts = Object.create(null);
       rows.forEach(r => counts[r.status] = (counts[r.status] || 0) + 1);
       const statuses = Object.keys(counts).sort((a, b) => RANK(a) - RANK(b));
       if (prefs.filter !== 'All' && !counts[prefs.filter]) prefs.filter = 'All';
-      const pill = (f, n, c) => `<button class="asrp-pill" data-f="${esc(f)}" aria-pressed="${prefs.filter === f}">` +
+      const pill = (f, n, c) => `<button type="button" class="asrp-pill" data-f="${esc(f)}" aria-pressed="${prefs.filter === f}">` +
         (c ? `<span class="asrp-dot ${SC(f)}"></span>` : '') + `${esc(f)} <span class="asrp-count">${n}</span></button>`;
       const html = pill('All', rows.length) + statuses.map(s => pill(s, counts[s], true)).join('');
       const pillsEl = bar.querySelector('.asrp-pills');
-      if (pillsEl.innerHTML !== html) pillsEl.innerHTML = html;
+      if (pillsEl._asrpHtml !== html) {
+        const focused = pillsEl.contains(document.activeElement) ? document.activeElement.dataset.f : null;
+        const left = pillsEl.scrollLeft;
+        pillsEl.innerHTML = html;
+        pillsEl.scrollLeft = left;
+        pillsEl._asrpHtml = html;
+        if (focused) [...pillsEl.children].find(b => b.dataset.f === focused)?.focus({preventScroll:true});
+      }
+      if (tabChanged) pillsEl.scrollLeft = 0;
+      updateSteps(pillsEl);
       bar.querySelectorAll('.asrp-sort button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.s === prefs.sort)));
-      bar.querySelector('.asrp-checked').textContent = db.__lastChecked ? 'Checked ' + fmtShort(db.__lastChecked) : '';
+      const checked = bar.querySelector('.asrp-checked');
+      const label = checkedAt ? 'Checked ' + fmtShort(checkedAt) : '';
+      if (checked.textContent !== label) checked.textContent = label;
 
       // per-row meta + filter. No nodes are added inside the portal's rows (its renderer owns them):
       // the line is drawn by CSS ::after from data attributes, and filtering is a data attribute too.
@@ -176,17 +243,78 @@
   }
 
   // ---------- detail view ----------
+  // The portal can swap reports without another window load event.
+  let historyTimer, historyPath = location.pathname, historyPane, ready = false;
+  let waitingForDetail = false;
+  function resetHistory() {
+    clearTimeout(historyTimer);
+    historyTimer = null;
+    ready = false;
+    document.querySelector('.asrp-history')?.remove();
+  }
+  function routeChanged() {
+    if (historyPath === location.pathname) return;
+    waitingForDetail = !!historyPane?.isConnected && !!historyPath.match(/\/reports\/OE\d+/);
+    historyPath = location.pathname;
+    resetHistory();
+    schedule();
+  }
+  function updateHistory(detailChanged = false) {
+    if (!alive()) return shutdown();
+    routeChanged();
+    const pane = document.querySelector('.item-container');
+    if (pane !== historyPane) {
+      historyPane = pane;
+      resetHistory();
+      waitingForDetail = false;
+    }
+    if (detailChanged) waitingForDetail = false;
+    const id = historyPath.match(/\/reports\/(OE\d+)/)?.[1];
+    // The title renders before Apple's spinner disappears. Require the
+    // actual thread or standalone timeline, not just the title container.
+    const visible = el => el && !el.closest('[hidden]') &&
+      getComputedStyle(el).display !== 'none' && getComputedStyle(el).visibility !== 'hidden';
+    const body = pane?.querySelectorAll('.entries-container, .item-timeline-center-container .item-timeline');
+    const populated = body && [...body].some(el => visible(el) && el.textContent.trim() &&
+      (!el.matches('.entries-container') || pane.querySelector('.item-details-callout')));
+    const loading = '[aria-busy="true"], [role="progressbar"]:not([aria-valuenow]), .loading-spinner, .spinner, .skeleton';
+    const titleId = pane?.querySelector('.item-details-callout .item-id')?.textContent.match(/OE\d+/)?.[0];
+    if (document.readyState !== 'complete' || !id || !populated || waitingForDetail ||
+        (titleId && titleId !== id) || pane.closest('[aria-busy="true"]') ||
+        [...pane.querySelectorAll(loading)].some(visible)) {
+      resetHistory();
+      return;
+    }
+    if (ready) { renderHistory(); return; }
+    // Require a quiet detail pane after the final loading mutation.
+    if (historyTimer && !detailChanged) return;
+    clearTimeout(historyTimer);
+    historyTimer = setTimeout(() => {
+      historyTimer = null;
+      ready = true;
+      updateHistory();
+    }, 350);
+  }
   function renderHistory() {
     const m = location.pathname.match(/\/reports\/(OE\d+)/);
     // Two portal layouts: (a) no comments: the timeline is absolutely positioned and centred;
     // (b) with comments: an .entries-container thread in normal flow. The card is always OUR node,
     // a direct child of .item-container (never inside the portal's own timeline or thread).
     const container = document.querySelector('.item-container');
-    if (!m || !container) return;
+    if (!m || !container) {
+      document.querySelector('.asrp-history')?.remove();
+      return;
+    }
     const rec = db[m[1]];
     let card = document.querySelector('.asrp-history');
     if (!rec) { if (card) card.remove(); return; }
-    if (!card) { card = document.createElement('section'); card.className = 'asrp-history'; }
+    if (card && card.dataset.id !== m[1]) { card.remove(); card = null; }
+    if (!card) {
+      card = document.createElement('details');
+      card.className = 'asrp-history';
+      card.dataset.id = m[1];
+      card.innerHTML = '<summary>Status history</summary><div class="asrp-body"></div>';
+    }
     const tlBox = container.querySelector('.item-timeline-center-container');
     const timeline = tlBox && tlBox.querySelector('.item-timeline');
     const callout = container.querySelector('.item-details-callout');
@@ -202,6 +330,7 @@
       // clear inline margins left over from the comments layout (SPA navigation reuses the card)
       if (card.style.marginLeft || card.style.marginRight) { card.style.marginLeft = ''; card.style.marginRight = ''; }
       const place = () => {
+        if (!alive() || !tlBox.isConnected || !card.isConnected || !card.classList.contains('asrp-floating')) return;
         const c = container.getBoundingClientRect(), b = tlBox.getBoundingClientRect();
         const top = Math.round(b.bottom - c.top + container.scrollTop + 16);
         const side = sideMargin();                         // full width, aligned with the report title
@@ -218,44 +347,89 @@
       const side = sideMargin() + 'px';
       if (card.style.marginLeft !== side) { card.style.marginLeft = side; card.style.marginRight = side; }
     }
+    if (!callout && !(tlBox && timeline)) { card.remove(); return; }
     const items = (rec.transitions || []).map(t =>
       `<li class="${SC(t.to)}">${esc(t.from)} → <b>${esc(t.to)}</b> <span class="asrp-when">· ${fmt(t.at)}${t.source === 'log' ? ' · imported' : ''}</span></li>`).reverse();
     items.push(`<li class="asrp-s-first"><span class="asrp-when">Tracking since ${fmt(rec.firstSeen)}</span></li>`);
-    const html = `<h3>Status history</h3><ol>${items.join('')}</ol>` +
+    const html = `<ol>${items.join('')}</ol>` +
       `<div class="asrp-foot">Now ${esc(rec.status) || '—'} · last checked ${rec.lastChecked ? fmt(rec.lastChecked) : '—'}</div>`;
-    if (card.dataset.id !== m[1] || card.innerHTML !== html) { card.innerHTML = html; card.dataset.id = m[1]; }
+    const body = card.querySelector('.asrp-body');
+    if (body.innerHTML !== html) body.innerHTML = html;
   }
 
   // ---------- wiring ----------
-  let timer = null;
+  // Only sample the portal on list changes. A clock refresh must never record
+  // a stale status from an idle tab over a newer observation.
+  let snapshot = '', checkedAt = '';
   async function tick() {
     if (!alive()) return shutdown();
-    const rows = readRows();
-    if (rows.length) await record(rows);
-    render();
-    renderHistory();
+    if (document.hidden) return;
+    if (busy) { pending = true; return; }
+    busy = true;
+    try {
+      const rows = readRows();
+      const signature = JSON.stringify([currentTab(), ...rows.map(r => [r.id, r.status, r.title, r.note])]);
+      if (rows.length && signature !== snapshot) {
+        const latest = await store.get(KEY);
+        if (!alive()) return;
+        if (latest) db = latest;
+        // Older imports can contain timezone offsets. Sort by instant.
+        for (const [id, report] of Object.entries(db)) {
+          if (!id.startsWith('OE') || !report.transitions?.length) continue;
+          report.transitions.sort((a,b) => Date.parse(a.at) - Date.parse(b.at));
+          report.lastChange = report.transitions.at(-1).at;
+        }
+        await seedOnce();
+        await record(rows);
+      }
+      if (!alive()) return shutdown();
+      checkedAt = now();
+      snapshot = signature;
+      render();
+      updateHistory();
+    } finally {
+      busy = false;
+      if (pending) { pending = false; schedule(); }
+    }
   }
-  const schedule = () => { clearTimeout(timer); timer = setTimeout(tick, 250); };
+  function schedule() {
+    if (!alive()) return shutdown();
+    if (timer !== null) return;
+    timer = setTimeout(() => { timer = null; tick(); }, 200);
+  }
 
   (async () => {
     db = (await store.get(KEY)) || {};
     prefs = Object.assign(prefs, (await store.get(PREF)) || {});
-    await seedOnce();
-    for (const [k, r] of Object.entries(db)) {          // migrate: older seed times were stored with +05:30
-      if (!k.startsWith('OE') || !r.transitions) continue;
-      r.transitions.forEach(t => { t.at = new Date(t.at).toISOString(); });
-      r.transitions.sort((a, b) => new Date(a.at) - new Date(b.at));
-      if (r.transitions.length) r.lastChange = r.transitions[r.transitions.length - 1].at;
-    }
-    await store.set(KEY, db);
-    tick();
-    observer = new MutationObserver(muts => {
+    // A saved filter can hide reports on a different tab or a new visit.
+    prefs.filter = 'All';
+    if (!alive()) return shutdown();
+    observer = new MutationObserver(mutations => {
+      if (!window.document) return;
       if (!alive()) return shutdown();
-      if (rendering) return;
-      if (muts.every(m => [...m.addedNodes, ...m.removedNodes].every(n => n.nodeType === 1 && (n.classList?.contains('asrp-bar') || n.classList?.contains('asrp-history'))) && m.type === 'childList')) return;
-      schedule();
-    }).observe(document.body, { childList: true, subtree: true, characterData: true });
-    interval = setInterval(() => alive() ? tick() : shutdown(), 60000); // refresh "x ago" labels
+      const own = node => node.nodeType === 1 && node.matches('.asrp-bar, .asrp-history');
+      const external = mutations.filter(m => {
+        const el = m.target.nodeType === 1 ? m.target : m.target.parentElement;
+        if (el?.closest('.asrp-bar, .asrp-history')) return false;
+        return m.type !== 'childList' || ![...m.addedNodes, ...m.removedNodes].every(own);
+      });
+      if (external.length) {
+        const detailChanged = external.some(m => {
+          const el = m.target.nodeType === 1 ? m.target : m.target.parentElement;
+          return !!el?.closest('.item-container');
+        });
+        if (detailChanged || historyPath !== location.pathname || !historyPane?.isConnected ||
+            external.some(m => m.attributeName === 'aria-busy')) updateHistory(detailChanged);
+        schedule();
+      }
+    });
+    observer.observe(document.body, { childList: true, subtree: true, characterData: true, attributeFilter: ['aria-busy', 'hidden'] });
+    interval = setInterval(tick, 60000);
+    document.addEventListener('visibilitychange', schedule);
+    window.addEventListener('load', schedule, { once: true });
+    window.addEventListener('popstate', routeChanged);
+    window.navigation?.addEventListener('currententrychange', routeChanged);
+    tick();
     window.addEventListener('resize', schedule);
   })();
 })();

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "ASR Report Pills",
-  "version": "1.0.0",
+  "version": "1.0.6",
   "description": "Status pills, sorting and status history for your own reports on the Apple Security Research portal. Data stays in this browser.",
   "author": "Jasminder Pal Singh (WSP, Kotkapura, Punjab)",
   "permissions": ["storage"],
